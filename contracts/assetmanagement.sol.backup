@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract AssetManagement {
+    enum AssetType {
+        PHONE,
+        LAPTOP,
+        TABLET,
+        DESKTOP,
+        OTHER
+    }
+
+    enum AssetStatus {
+        ACTIVE,
+        LOST,
+        DECOMMISSIONED
+    }
+
+    struct Asset {
+        string serialNumber;
+        string name;
+        address currentOwner;
+        uint256 createdAt;
+        address[] ownershipHistory;
+        address[] historyCreators; // Track who added each owner to history
+        AssetType assetType;
+        AssetStatus status;
+    }
+
+    mapping(string => Asset) private assets;
+    mapping(string => bool) private assetExists;
+    string[] private assetSerialNumbers;
+
+    // Role management
+    address public admin;
+    mapping(address => bool) public assetManagers;
+    mapping(address => bool) public auditors;
+
+    // Events
+    event AssetCreated(string serialNumber, address owner, AssetType assetType, AssetStatus status, address creator);
+    event OwnershipTransferred(string serialNumber, address from, address to, address initiatedBy);
+    event StatusChanged(string serialNumber, AssetStatus oldStatus, AssetStatus newStatus, address changedBy);
+    event RoleGranted(string role, address account);
+    event RoleRevoked(string role, address account);
+    event AdminTransferred(address oldAdmin, address newAdmin);
+
+    constructor() {
+        admin = msg.sender;
+        assetManagers[msg.sender] = true;
+        auditors[msg.sender] = true;
+    }
+
+    // Modifiers
+    modifier onlyAdmin() {
+        require(msg.sender == admin, "Only admin");
+        _;
+    }
+
+    modifier onlyAssetManager() {
+        require(assetManagers[msg.sender], "Only asset manager");
+        _;
+    }
+
+    modifier onlyAuditorOrAdmin() {
+        require(auditors[msg.sender] || msg.sender == admin, "Only auditor or admin");
+        _;
+    }
+
+    modifier validString(string memory _str, uint256 maxLength) {
+        require(bytes(_str).length > 0, "String cannot be empty");
+        require(bytes(_str).length <= maxLength, "String too long");
+        _;
+    }
+
+    modifier validAddress(address _addr) {
+        require(_addr != address(0), "Invalid address: zero address");
+        _;
+    }
+
+    modifier assetExistsCheck(string memory _serialNumber) {
+        require(assetExists[_serialNumber], "Asset not found");
+        _;
+    }
+
+    // Role management functions
+    function grantAssetManager(address _manager) public onlyAdmin validAddress(_manager) {
+        require(!assetManagers[_manager], "Already asset manager");
+        assetManagers[_manager] = true;
+        emit RoleGranted("ASSET_MANAGER", _manager);
+    }
+
+    function revokeAssetManager(address _manager) public onlyAdmin {
+        require(_manager != admin, "Cannot revoke admin");
+        require(assetManagers[_manager], "Not an asset manager");
+        assetManagers[_manager] = false;
+        emit RoleRevoked("ASSET_MANAGER", _manager);
+    }
+
+    function grantAuditor(address _auditor) public onlyAdmin validAddress(_auditor) {
+        require(!auditors[_auditor], "Already auditor");
+        auditors[_auditor] = true;
+        emit RoleGranted("AUDITOR", _auditor);
+    }
+
+    function revokeAuditor(address _auditor) public onlyAdmin {
+        require(auditors[_auditor], "Not an auditor");
+        auditors[_auditor] = false;
+        emit RoleRevoked("AUDITOR", _auditor);
+    }
+
+    function transferAdmin(address _newAdmin) public onlyAdmin validAddress(_newAdmin) {
+        require(_newAdmin != admin, "Already admin");
+
+        address oldAdmin = admin;
+
+        // Revoke old admin roles
+        assetManagers[oldAdmin] = false;
+        auditors[oldAdmin] = false;
+
+        // Grant new admin
+        admin = _newAdmin;
+        assetManagers[_newAdmin] = true;
+        auditors[_newAdmin] = true;
+
+        emit AdminTransferred(oldAdmin, _newAdmin);
+    }
+
+    // Asset functions with role checks
+    function createAsset(
+        string memory _serialNumber,
+        string memory _name,
+        AssetType _assetType,
+        AssetStatus _status,
+        address _initialOwner
+    ) public onlyAssetManager
+    validString(_serialNumber, 100)
+    validString(_name, 200)
+    validAddress(_initialOwner)
+    {
+        require(!assetExists[_serialNumber], "Asset already exists");
+        require(_status == AssetStatus.ACTIVE, "New assets must be ACTIVE");
+
+        Asset storage asset = assets[_serialNumber];
+        asset.serialNumber = _serialNumber;
+        asset.name = _name;
+        asset.currentOwner = _initialOwner;
+        asset.createdAt = block.timestamp;
+        asset.assetType = _assetType;
+        asset.status = _status;
+        asset.ownershipHistory.push(_initialOwner);
+        asset.historyCreators.push(msg.sender); // Track who created the asset
+
+        assetExists[_serialNumber] = true;
+        assetSerialNumbers.push(_serialNumber);
+
+        emit AssetCreated(_serialNumber, _initialOwner, _assetType, _status, msg.sender);
+    }
+
+    function transferOwnership(
+        string memory _serialNumber,
+        address _newOwner
+    ) public
+    validAddress(_newOwner)
+    assetExistsCheck(_serialNumber)
+    {
+        Asset storage asset = assets[_serialNumber];
+
+        // NEW: Only asset managers or admin can transfer (NOT the owner unless they have role)
+        require(
+            assetManagers[msg.sender] || msg.sender == admin,
+            "Only asset manager or admin can transfer"
+        );
+
+        require(_newOwner != asset.currentOwner, "Cannot transfer to current owner");
+        require(asset.status == AssetStatus.ACTIVE, "Cannot transfer non-active asset");
+
+        address previousOwner = asset.currentOwner;
+        asset.currentOwner = _newOwner;
+        asset.ownershipHistory.push(_newOwner);
+        asset.historyCreators.push(msg.sender);
+
+        emit OwnershipTransferred(_serialNumber, previousOwner, _newOwner, msg.sender);
+    }
+
+    function updateAssetStatus(
+        string memory _serialNumber,
+        AssetStatus _newStatus
+    ) public
+    onlyAssetManager
+    assetExistsCheck(_serialNumber)
+    {
+        Asset storage asset = assets[_serialNumber];
+
+        require(asset.status != _newStatus, "Status already set");
+
+        // Validate status transitions
+        if (asset.status == AssetStatus.DECOMMISSIONED) {
+            revert("Cannot change status of DECOMMISSIONED asset");
+        }
+        if (_newStatus == AssetStatus.ACTIVE && asset.status == AssetStatus.LOST) {
+            revert("Cannot reactivate LOST asset");
+        }
+
+        AssetStatus oldStatus = asset.status;
+        asset.status = _newStatus;
+
+        emit StatusChanged(_serialNumber, oldStatus, _newStatus, msg.sender);
+    }
+
+    // View functions
+    function getAsset(string memory _serialNumber)
+    public
+    view
+    assetExistsCheck(_serialNumber)
+    returns (
+        string memory,
+        string memory,
+        address,
+        uint256,
+        address[] memory,
+        AssetType,
+        AssetStatus
+    )
+    {
+        Asset storage asset = assets[_serialNumber];
+        return (
+            asset.serialNumber,
+            asset.name,
+            asset.currentOwner,
+            asset.createdAt,
+            asset.ownershipHistory,
+            asset.assetType,
+            asset.status
+        );
+    }
+
+    function getFullAssetHistory(string memory _serialNumber)
+    public
+    view
+    onlyAuditorOrAdmin
+    assetExistsCheck(_serialNumber)
+    returns (address[] memory, address[] memory)
+    {
+        Asset storage asset = assets[_serialNumber];
+        return (asset.ownershipHistory, asset.historyCreators);
+    }
+
+    function getAssetWithHistory(string memory _serialNumber)
+    public
+    view
+    onlyAuditorOrAdmin
+    assetExistsCheck(_serialNumber)
+    returns (
+        string memory,
+        string memory,
+        address,
+        uint256,
+        address[] memory,
+        address[] memory,
+        AssetType,
+        AssetStatus
+    )
+    {
+        Asset storage asset = assets[_serialNumber];
+        return (
+            asset.serialNumber,
+            asset.name,
+            asset.currentOwner,
+            asset.createdAt,
+            asset.ownershipHistory,
+            asset.historyCreators,
+            asset.assetType,
+            asset.status
+        );
+    }
+
+    function getAllAssetSerialNumbers() public view returns (string[] memory) {
+        return assetSerialNumbers;
+    }
+
+    function getAssetCount() public view returns (uint256) {
+        return assetSerialNumbers.length;
+    }
+
+    function getAssetTypeAsString(AssetType _assetType) public pure returns (string memory) {
+        if (_assetType == AssetType.PHONE) return "PHONE";
+        if (_assetType == AssetType.LAPTOP) return "LAPTOP";
+        if (_assetType == AssetType.TABLET) return "TABLET";
+        if (_assetType == AssetType.DESKTOP) return "DESKTOP";
+        return "OTHER";
+    }
+
+    function getAssetStatusAsString(AssetStatus _status) public pure returns (string memory) {
+        if (_status == AssetStatus.ACTIVE) return "ACTIVE";
+        if (_status == AssetStatus.LOST) return "LOST";
+        return "DECOMMISSIONED";
+    }
+
+    function isValidStatusTransition(AssetStatus _old, AssetStatus _new) public pure returns (bool) {
+        if (_old == AssetStatus.DECOMMISSIONED) return false;
+        if (_old == AssetStatus.LOST && _new == AssetStatus.ACTIVE) return false;
+        return true;
+    }
+
+    // Helper functions for frontend
+    function getUserRole(address _user) public view returns (string memory) {
+        if (_user == admin) return "ADMIN";
+        if (assetManagers[_user]) return "ASSET_MANAGER";
+        if (auditors[_user]) return "AUDITOR";
+        return "VIEWER";
+    }
+
+    function canCreateAsset(address _user) public view returns (bool) {
+        return assetManagers[_user] || _user == admin;
+    }
+
+    function isAssetManager(address _user) public view returns (bool) {
+        return assetManagers[_user];
+    }
+
+    function isAuditor(address _user) public view returns (bool) {
+        return auditors[_user];
+    }
+
+    function isAdmin(address _user) public view returns (bool) {
+        return _user == admin;
+    }
+}

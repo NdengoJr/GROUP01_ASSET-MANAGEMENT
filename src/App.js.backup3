@@ -1,0 +1,282 @@
+mport { useState } from "react";
+import { ethers } from "ethers";
+import AssetManagement from "./AssetManagement.json";
+
+const contractAddress = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
+
+// Asset type options
+const ASSET_TYPES = [
+  { value: 0, label: "PHONE" },
+  { value: 1, label: "LAPTOP" },
+  { value: 2, label: "TABLET" },
+  { value: 3, label: "DESKTOP" },
+  { value: 4, label: "OTHER" }
+];
+
+function App() {
+  const [serial, setSerial] = useState("");
+  const [name, setName] = useState("");
+  const [assetType, setAssetType] = useState(0); // Default to PHONE (0)
+  const [asset, setAsset] = useState(null);
+  const [allAssets, setAllAssets] = useState([]);
+  const [loading, setLoading] = useState(false);
+
+  async function connectContract() {
+    const provider = new ethers.JsonRpcProvider("http://localhost:8545");
+    const signer = await provider.getSigner();
+    return new ethers.Contract(contractAddress, AssetManagement.abi, signer);
+  }
+
+  async function createAsset() {
+    try {
+      if (!serial || !name) {
+        alert("Please enter both serial number and name");
+        return;
+      }
+      
+      const contract = await connectContract();
+      // Pass assetType as the third parameter (0=PHONE, 1=LAPTOP, etc.)
+      const tx = await contract.createAsset(serial, name, assetType);
+      await tx.wait();
+      alert("Asset registered successfully!");
+      
+      // Clear inputs
+      setSerial("");
+      setName("");
+      setAssetType(0);
+    } catch (error) {
+      alert("Error: " + error.message);
+    }
+  }
+
+  async function getAsset() {
+    try {
+      const contract = await connectContract();
+      const data = await contract.getAsset(serial);
+      
+      // Get asset type string
+      const typeString = await contract.getAssetTypeAsString(data[5]);
+      
+      setAsset({
+        serialNumber: data[0],
+        name: data[1],
+        currentOwner: data[2],
+        createdAt: Number(data[3]),
+        ownershipHistory: data[4],
+        assetType: typeString
+      });
+      
+      alert("Asset retrieved successfully");
+    } catch (error) {
+      alert("Error: " + error.message);
+    }
+  }
+
+  async function getAllAssets() {
+    try {
+      setLoading(true);
+      const contract = await connectContract();
+      
+      const serialNumbers = await contract.getAllAssetSerialNumbers();
+      
+      const assetsList = [];
+      for (const serialNum of serialNumbers) {
+        const data = await contract.getAsset(serialNum);
+        const typeString = await contract.getAssetTypeAsString(data[5]);
+        
+        assetsList.push({
+          serialNumber: data[0],
+          name: data[1],
+          currentOwner: data[2],
+          createdAt: Number(data[3]),
+          ownershipHistory: data[4],
+          assetType: typeString
+        });
+      }
+      
+      setAllAssets(assetsList);
+      alert(`Found ${assetsList.length} asset(s)`);
+    } catch (error) {
+      alert("Error: " + error.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div style={{ padding: "20px", maxWidth: "1200px", margin: "0 auto" }}>
+      <h2>Blockchain Asset Management</h2>
+
+      <div style={{ 
+        backgroundColor: "#f5f5f5", 
+        padding: "20px", 
+        borderRadius: "8px",
+        marginBottom: "20px"
+      }}>
+        <h3>Register New Asset</h3>
+        <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", marginBottom: "15px" }}>
+          <input
+            placeholder="Serial Number"
+            value={serial}
+            onChange={(e) => setSerial(e.target.value)}
+            style={{ padding: "10px", flex: "1", minWidth: "200px" }}
+          />
+          <input
+            placeholder="Asset Name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            style={{ padding: "10px", flex: "1", minWidth: "200px" }}
+          />
+          <select
+            value={assetType}
+            onChange={(e) => setAssetType(parseInt(e.target.value))}
+            style={{ padding: "10px", flex: "1", minWidth: "200px" }}
+          >
+            {ASSET_TYPES.map((type) => (
+              <option key={type.value} value={type.value}>
+                {type.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        
+        <button 
+          onClick={createAsset} 
+          style={{ 
+            padding: "10px 30px", 
+            backgroundColor: "#1976d2",
+            color: "white",
+            border: "none",
+            borderRadius: "4px",
+            cursor: "pointer"
+          }}
+        >
+          Register Asset
+        </button>
+      </div>
+
+      <div style={{ 
+        backgroundColor: "#f5f5f5", 
+        padding: "20px", 
+        borderRadius: "8px",
+        marginBottom: "20px"
+      }}>
+        <h3>View Asset</h3>
+        <div style={{ display: "flex", gap: "10px", marginBottom: "15px" }}>
+          <input
+            placeholder="Enter Serial Number"
+            value={serial}
+            onChange={(e) => setSerial(e.target.value)}
+            style={{ padding: "10px", flex: "1" }}
+          />
+          <button 
+            onClick={getAsset} 
+            style={{ 
+              padding: "10px 20px",
+              backgroundColor: "#388e3c",
+              color: "white",
+              border: "none",
+              borderRadius: "4px",
+              cursor: "pointer"
+            }}
+          >
+            View Asset
+          </button>
+          <button 
+            onClick={getAllAssets} 
+            disabled={loading}
+            style={{ 
+              padding: "10px 20px",
+              backgroundColor: "#ff9800",
+              color: "white",
+              border: "none",
+              borderRadius: "4px",
+              cursor: loading ? "not-allowed" : "pointer",
+              opacity: loading ? 0.6 : 1
+            }}
+          >
+            {loading ? "Loading..." : "List All Assets"}
+          </button>
+        </div>
+      </div>
+
+      {asset && (
+        <div style={{ 
+          marginBottom: "20px", 
+          padding: "20px", 
+          border: "1px solid #4caf50",
+          borderRadius: "8px",
+          backgroundColor: "#e8f5e9"
+        }}>
+          <h3>Asset Details</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "10px" }}>
+            <p><b>Serial:</b> {asset.serialNumber}</p>
+            <p><b>Name:</b> {asset.name}</p>
+            <p><b>Type:</b> {asset.assetType}</p>
+            <p><b>Owner:</b> <span style={{ fontFamily: "monospace", fontSize: "12px" }}>{asset.currentOwner}</span></p>
+            <p><b>Created At:</b> {new Date(asset.createdAt * 1000).toLocaleString()}</p>
+            <p><b>Ownership History:</b> {asset.ownershipHistory.length} owner(s)</p>
+          </div>
+        </div>
+      )}
+
+      {allAssets.length > 0 && (
+        <div style={{ marginTop: "30px" }}>
+          <h3>All Assets ({allAssets.length})</h3>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", border: "1px solid #ccc" }}>
+              <thead>
+                <tr style={{ backgroundColor: "#1976d2", color: "white" }}>
+                  <th style={{ padding: "12px", border: "1px solid #ccc", textAlign: "left" }}>Serial Number</th>
+                  <th style={{ padding: "12px", border: "1px solid #ccc", textAlign: "left" }}>Name</th>
+                  <th style={{ padding: "12px", border: "1px solid #ccc", textAlign: "left" }}>Type</th>
+                  <th style={{ padding: "12px", border: "1px solid #ccc", textAlign: "left" }}>Owner</th>
+                  <th style={{ padding: "12px", border: "1px solid #ccc", textAlign: "left" }}>Created At</th>
+                  <th style={{ padding: "12px", border: "1px solid #ccc", textAlign: "left" }}>Owners</th>
+                </tr>
+              </thead>
+              <tbody>
+                {allAssets.map((assetItem, index) => (
+                  <tr key={index} style={{ 
+                    border: "1px solid #ccc",
+                    backgroundColor: index % 2 === 0 ? "#f9f9f9" : "white"
+                  }}>
+                    <td style={{ padding: "10px", border: "1px solid #ccc" }}>{assetItem.serialNumber}</td>
+                    <td style={{ padding: "10px", border: "1px solid #ccc" }}>{assetItem.name}</td>
+                    <td style={{ padding: "10px", border: "1px solid #ccc" }}>
+                      <span style={{
+                        padding: "4px 8px",
+                        borderRadius: "4px",
+                        backgroundColor: 
+                          assetItem.assetType === "PHONE" ? "#e3f2fd" :
+                          assetItem.assetType === "LAPTOP" ? "#f3e5f5" :
+                          assetItem.assetType === "TABLET" ? "#e8f5e9" :
+                          assetItem.assetType === "DESKTOP" ? "#fff3e0" : "#f5f5f5",
+                        color: "#333",
+                        fontSize: "12px",
+                        fontWeight: "bold"
+                      }}>
+                        {assetItem.assetType}
+                      </span>
+                    </td>
+                    <td style={{ padding: "10px", border: "1px solid #ccc", fontFamily: "monospace", fontSize: "12px" }}>
+                      {assetItem.currentOwner}
+                    </td>
+                    <td style={{ padding: "10px", border: "1px solid #ccc" }}>
+                      {new Date(assetItem.createdAt * 1000).toLocaleDateString()}
+                    </td>
+                    <td style={{ padding: "10px", border: "1px solid #ccc", textAlign: "center" }}>
+                      {assetItem.ownershipHistory.length}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

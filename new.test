@@ -1,0 +1,1733 @@
+import { useState, useEffect, useCallback } from "react";
+import { ethers } from "ethers";
+
+// Use this minimal working ABI
+const MINIMAL_ABI = [
+  "function admin() view returns (address)",
+  "function assetManagers(address) view returns (bool)",
+  "function auditors(address) view returns (bool)",
+  "function getUserRole(address) view returns (string)",
+  "function isAssetManager(address) view returns (bool)",
+  "function isAuditor(address) view returns (bool)",
+  "function isAdmin(address) view returns (bool)",
+  "function getAllAssetSerialNumbers() view returns (string[])",
+  "function getAsset(string) view returns (string,string,address,uint256,address[],uint8,uint8)",
+  "function getAssetTypeAsString(uint8) pure returns (string)",
+  "function getAssetStatusAsString(uint8) pure returns (string)",
+  "function grantAssetManager(address)",
+  "function revokeAssetManager(address)",
+  "function grantAuditor(address)",
+  "function revokeAuditor(address)",
+  "function createAsset(string,string,uint8,uint8)",
+  "function transferOwnership(string,address)",
+  "function updateAssetStatus(string,uint8)",
+  "function getFullAssetHistory(string) view returns (address[])"
+];
+
+// Try connecting first before showing interface
+async function checkContractConnection() {
+  try {
+    const provider = new ethers.JsonRpcProvider("http://localhost:8545");
+    const contractAddress = getContractAddress();
+    const code = await provider.getCode(contractAddress);
+
+    if (code === "0x") {
+      throw new Error("Contract not deployed at this address. Please deploy the contract first.");
+    }
+
+    const contract = new ethers.Contract(contractAddress, MINIMAL_ABI, provider);
+    // Try a simple call
+    await contract.admin();
+    return true;
+  } catch (error) {
+    console.error("Contract connection failed:", error);
+    return false;
+  }
+}
+
+const getContractAddress = () => {
+  return process.env.REACT_APP_CONTRACT_ADDRESS || "0xB67EDc3da9d8dC462FC952cf5b9af0762c85daEa";
+};
+
+const ASSET_TYPES = [
+  { value: 0, label: "PHONE" },
+  { value: 1, label: "LAPTOP" },
+  { value: 2, label: "TABLET" },
+  { value: 3, label: "DESKTOP" },
+  { value: 4, label: "OTHER" }
+];
+
+const ASSET_STATUSES = [
+  { value: 0, label: "ACTIVE" },
+  { value: 1, label: "LOST" },
+  { value: 2, label: "DECOMMISSIONED" }
+];
+
+const ROLE_COLORS = {
+  ADMIN: "#f44336",
+  ASSET_MANAGER: "#4caf50",
+  AUDITOR: "#ff9800",
+  VIEWER: "#757575"
+};
+
+function App() {
+  const [serial, setSerial] = useState("");
+  const [name, setName] = useState("");
+  const [assetType, setAssetType] = useState(0);
+  const [assetStatus, setAssetStatus] = useState(0);
+  const [asset, setAsset] = useState(null);
+  const [allAssets, setAllAssets] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [statusUpdateMap, setStatusUpdateMap] = useState({});
+
+  const [wallets, setWallets] = useState([]);
+  const [selectedWallet, setSelectedWallet] = useState(null);
+  const [selectedAccountDetails, setSelectedAccountDetails] = useState(null);
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [showLoginAccountModal, setShowLoginAccountModal] = useState(false);
+  const [loginAccountDetails, setLoginAccountDetails] = useState(null);
+
+  const [userRole, setUserRole] = useState("");
+  const [fullHistory, setFullHistory] = useState([]);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [error, setError] = useState("");
+  const [contractAddress, setContractAddress] = useState(getContractAddress());
+  const [contractConnected, setContractConnected] = useState(false);
+  const [isLoadingWallets, setIsLoadingWallets] = useState(true);
+  const [allAvailableWallets, setAllAvailableWallets] = useState([]); // Track all wallets for transfer restriction
+
+  // Check contract connection and load wallets on mount
+  useEffect(() => {
+    const init = async () => {
+      const connected = await checkContractConnection();
+      setContractConnected(connected);
+
+      if (!connected) {
+        setError("Contract not connected. Please deploy AssetManagement.sol first.");
+        setIsLoadingWallets(false);
+      } else {
+        await fetchWallets();
+        // Check if user was previously logged in
+        const lastAccount = localStorage.getItem('assetMgmt_lastAccount');
+        if (lastAccount) {
+          const wallet = wallets.find(w => w.address === lastAccount);
+          if (wallet) {
+            setSelectedWallet(wallet.index);
+            setIsLoggedIn(true);
+            checkUserRole(wallet.address);
+          }
+        }
+      }
+    };
+    init();
+  }, []);
+
+  const validateAddress = (address) => {
+    return /^0x[a-fA-F0-9]{40}$/.test(address);
+  };
+
+  const fetchWallets = useCallback(async () => {
+    try {
+      setIsLoadingWallets(true);
+      setError("");
+      const provider = new ethers.JsonRpcProvider("http://localhost:8545");
+      const accounts = await provider.listAccounts();
+
+      const walletList = await Promise.all(
+        accounts.map(async (account, index) => {
+          try {
+            const balance = await provider.getBalance(account.address);
+            let role = "VIEWER";
+
+            if (contractConnected) {
+              try {
+                const contract = new ethers.Contract(contractAddress, MINIMAL_ABI, provider);
+                role = await contract.getUserRole(account.address);
+              } catch {
+                role = "VIEWER";
+              }
+            }
+
+            return {
+              address: account.address,
+              index: index,
+              balance: parseFloat(ethers.formatEther(balance)).toFixed(4) + " ETH",
+              role: role
+            };
+          } catch (err) {
+            console.error(`Error fetching wallet ${index}:`, err);
+            return {
+              address: account.address,
+              index: index,
+              balance: "0 ETH",
+              role: "ERROR",
+              error: true
+            };
+          }
+        })
+      );
+
+      setWallets(walletList);
+      setAllAvailableWallets(walletList); // Store all wallets for transfer validation
+      setIsLoadingWallets(false);
+    } catch (error) {
+      console.error("Error fetching wallets:", error);
+      setError("Failed to connect to blockchain. Make sure Ganache is running.");
+      setIsLoadingWallets(false);
+    }
+  }, [contractAddress, contractConnected]);
+
+  const connectContract = useCallback(async () => {
+    try {
+      const provider = new ethers.JsonRpcProvider("http://localhost:8545");
+      const signer = await provider.getSigner(selectedWallet);
+      return new ethers.Contract(contractAddress, MINIMAL_ABI, signer);
+    } catch (error) {
+      throw new Error(`Failed to connect to contract: ${error.message}`);
+    }
+  }, [selectedWallet, contractAddress]);
+
+  const handleLogin = async (walletIndex) => {
+    const wallet = wallets.find(w => w.index === walletIndex);
+    if (!wallet) return;
+
+    setSelectedWallet(walletIndex);
+    setIsLoggedIn(true);
+
+    // Save to localStorage
+    localStorage.setItem('assetMgmt_lastAccount', wallet.address);
+
+    // Check user role
+    await checkUserRole(wallet.address);
+  };
+
+  const handleLogout = () => {
+    setSelectedWallet(null);
+    setIsLoggedIn(false);
+    setUserRole("");
+    setAsset(null);
+    setAllAssets([]);
+    localStorage.removeItem('assetMgmt_lastAccount');
+  };
+
+  const checkUserRole = useCallback(async (address = null) => {
+    try {
+      if (!contractConnected) return;
+
+      const provider = new ethers.JsonRpcProvider("http://localhost:8545");
+      const contract = new ethers.Contract(contractAddress, MINIMAL_ABI, provider);
+      const currentAddress = address || wallets[selectedWallet]?.address;
+
+      if (currentAddress) {
+        const role = await contract.getUserRole(currentAddress);
+        setUserRole(role);
+      }
+    } catch (error) {
+      console.error("Error checking role:", error);
+      setUserRole("VIEWER");
+    }
+  }, [selectedWallet, wallets, contractAddress, contractConnected]);
+
+  // View account details from login page
+  const viewLoginAccountDetails = async (walletIndex) => {
+    try {
+      if (!contractConnected) {
+        alert("Contract not deployed. Please deploy AssetManagement.sol first.");
+        return;
+      }
+
+      const provider = new ethers.JsonRpcProvider("http://localhost:8545");
+      const account = await provider.getSigner(walletIndex);
+      const address = await account.getAddress();
+      const balance = await provider.getBalance(address);
+      const contract = new ethers.Contract(contractAddress, MINIMAL_ABI, provider);
+
+      try {
+        const adminAddress = await contract.admin();
+
+        const [role, isManager, isAuditor] = await Promise.all([
+          contract.getUserRole(address),
+          contract.isAssetManager(address),
+          contract.isAuditor(address)
+        ]);
+
+        setLoginAccountDetails({
+          index: walletIndex,
+          address: address,
+          balance: parseFloat(ethers.formatEther(balance)).toFixed(4) + " ETH",
+          role: role,
+          isManager: isManager,
+          isAuditor: isAuditor,
+          isAdmin: address.toLowerCase() === adminAddress.toLowerCase()
+        });
+        setShowLoginAccountModal(true);
+      } catch (contractError) {
+        alert("Contract function error. Make sure you're using the correct contract address and ABI.");
+        console.error("Contract call failed:", contractError);
+      }
+    } catch (error) {
+      alert("Error loading account details: " + error.message);
+    }
+  };
+
+  // View account details from main app (after login)
+  const viewAccountDetails = async (walletIndex) => {
+    try {
+      if (!contractConnected) {
+        alert("Contract not deployed. Please deploy AssetManagement.sol first.");
+        return;
+      }
+
+      const provider = new ethers.JsonRpcProvider("http://localhost:8545");
+      const account = await provider.getSigner(walletIndex);
+      const address = await account.getAddress();
+      const balance = await provider.getBalance(address);
+      const contract = new ethers.Contract(contractAddress, MINIMAL_ABI, provider);
+
+      try {
+        const adminAddress = await contract.admin();
+
+        const [role, isManager, isAuditor] = await Promise.all([
+          contract.getUserRole(address),
+          contract.isAssetManager(address),
+          contract.isAuditor(address)
+        ]);
+
+        setSelectedAccountDetails({
+          index: walletIndex,
+          address: address,
+          balance: parseFloat(ethers.formatEther(balance)).toFixed(4) + " ETH",
+          role: role,
+          isManager: isManager,
+          isAuditor: isAuditor,
+          isAdmin: address.toLowerCase() === adminAddress.toLowerCase()
+        });
+        setShowAccountModal(true);
+      } catch (contractError) {
+        alert("Contract function error. Make sure you're using the correct contract address and ABI.");
+        console.error("Contract call failed:", contractError);
+      }
+    } catch (error) {
+      alert("Error loading account details: " + error.message);
+    }
+  };
+
+  const viewFullHistory = async (serialNumber) => {
+    try {
+      const contract = await connectContract();
+      const history = await contract.getFullAssetHistory(serialNumber);
+      setFullHistory(history);
+      setShowHistoryModal(true);
+    } catch (error) {
+      alert("Error: Only Auditors can view full history");
+    }
+  };
+
+  const createAsset = async () => {
+    try {
+      setError("");
+      const trimmedSerial = serial.trim();
+      const trimmedName = name.trim();
+
+      if (!trimmedSerial || !trimmedName) {
+        alert("Please enter both serial number and name");
+        return;
+      }
+
+      const contract = await connectContract();
+      const tx = await contract.createAsset(trimmedSerial, trimmedName, assetType, assetStatus);
+      await tx.wait();
+      alert("Asset registered successfully!");
+
+      setSerial("");
+      setName("");
+      setAssetType(0);
+      setAssetStatus(0);
+      getAllAssets();
+    } catch (error) {
+      if (error.message.includes("Only asset manager")) {
+        alert("Error: Only Asset Managers can register assets");
+      } else if (error.message.includes("Asset already exists")) {
+        alert("Error: Asset with this serial already exists");
+      } else if (error.message.includes("New assets must be ACTIVE")) {
+        alert("Error: New assets must be created as ACTIVE");
+      } else {
+        alert("Error: " + error.message);
+      }
+    }
+  };
+
+  const getAsset = async (serialToGet = null) => {
+    try {
+      setError("");
+      const serialNumber = serialToGet || serial;
+
+      if (!serialNumber) {
+        alert("Please enter a serial number");
+        return;
+      }
+
+      const contract = await connectContract();
+      const data = await contract.getAsset(serialNumber);
+      const typeString = await contract.getAssetTypeAsString(data[5]);
+      const statusString = await contract.getAssetStatusAsString(data[6]);
+
+      setAsset({
+        serialNumber: data[0],
+        name: data[1],
+        currentOwner: data[2],
+        createdAt: Number(data[3]),
+        ownershipHistory: data[4],
+        assetType: typeString,
+        status: statusString,
+        statusValue: Number(data[6])
+      });
+
+      if (!serialToGet) {
+        alert("Asset retrieved successfully");
+      }
+    } catch (error) {
+      alert("Error: " + error.message);
+    }
+  };
+
+  const getAllAssets = async () => {
+    try {
+      setLoading(true);
+      setError("");
+      const provider = new ethers.JsonRpcProvider("http://localhost:8545");
+      const contract = new ethers.Contract(contractAddress, MINIMAL_ABI, provider);
+
+      const serialNumbers = await contract.getAllAssetSerialNumbers();
+
+      const assetsList = [];
+      for (const serialNum of serialNumbers) {
+        try {
+          const data = await contract.getAsset(serialNum);
+          const typeString = await contract.getAssetTypeAsString(data[5]);
+          const statusString = await contract.getAssetStatusAsString(data[6]);
+
+          assetsList.push({
+            serialNumber: data[0],
+            name: data[1],
+            currentOwner: data[2],
+            createdAt: Number(data[3]),
+            ownershipHistory: data[4],
+            assetType: typeString,
+            status: statusString,
+            statusValue: Number(data[6])
+          });
+        } catch (err) {
+          console.error(`Error fetching asset ${serialNum}:`, err);
+        }
+      }
+
+      setAllAssets(assetsList);
+    } catch (error) {
+      setError("Error loading assets: " + error.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const transferAsset = async (serialNumber) => {
+    // Show dropdown of available wallets instead of free-form input
+    const availableWallets = allAvailableWallets.filter(wallet =>
+      wallet.address.toLowerCase() !== wallets[selectedWallet]?.address?.toLowerCase()
+    );
+
+    if (availableWallets.length === 0) {
+      alert("No other wallets available for transfer.");
+      return;
+    }
+
+    // Create wallet selection dropdown
+    const walletOptions = availableWallets.map(wallet =>
+      `${wallet.index + 1}. ${wallet.address.slice(0, 10)}... (${wallet.role})`
+    ).join('\n');
+
+    const selection = prompt(
+      `Select new owner for asset ${serialNumber}:\n\n${walletOptions}\n\nEnter wallet number (1-${availableWallets.length}):`
+    );
+
+    if (!selection) {
+      alert("Transfer cancelled");
+      return;
+    }
+
+    const walletIndex = parseInt(selection) - 1;
+    if (isNaN(walletIndex) || walletIndex < 0 || walletIndex >= availableWallets.length) {
+      alert("Invalid selection. Please enter a valid wallet number.");
+      return;
+    }
+
+    const newOwner = availableWallets[walletIndex].address;
+
+    try {
+      const contract = await connectContract();
+      const tx = await contract.transferOwnership(serialNumber, newOwner);
+      await tx.wait();
+      alert(`Asset transferred successfully to Account ${availableWallets[walletIndex].index + 1}!`);
+
+      getAsset(serialNumber);
+      getAllAssets();
+    } catch (error) {
+      if (error.message.includes("Cannot transfer non-active asset")) {
+        alert("Error: Only ACTIVE assets can be transferred");
+      } else if (error.message.includes("Only owner can transfer")) {
+        alert("Error: Only the current owner can transfer this asset");
+      } else if (error.message.includes("Cannot transfer to yourself")) {
+        alert("Error: Cannot transfer asset to yourself");
+      } else {
+        alert("Error: " + error.message);
+      }
+    }
+  };
+
+  const updateStatus = async (serialNumber, currentStatus) => {
+    const newStatus = statusUpdateMap[serialNumber] || 0;
+
+    try {
+      const contract = await connectContract();
+      const tx = await contract.updateAssetStatus(serialNumber, newStatus);
+      await tx.wait();
+      alert(`Status updated successfully!`);
+
+      getAsset(serialNumber);
+      getAllAssets();
+    } catch (error) {
+      alert("Error: " + error.message);
+    }
+  };
+
+  const handleStatusChange = (serialNumber, value) => {
+    setStatusUpdateMap(prev => ({
+      ...prev,
+      [serialNumber]: parseInt(value)
+    }));
+  };
+
+  useEffect(() => {
+    if (wallets.length > 0 && contractConnected && isLoggedIn && selectedWallet !== null) {
+      checkUserRole();
+    }
+  }, [selectedWallet, wallets, checkUserRole, isLoggedIn, contractConnected]);
+
+  useEffect(() => {
+    const handleKeyPress = (e) => {
+      if (e.key === 'Escape') {
+        setShowAccountModal(false);
+        setShowHistoryModal(false);
+        setShowLoginAccountModal(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyPress);
+    return () => window.removeEventListener('keydown', handleKeyPress);
+  }, []);
+
+  const canCreate = userRole === "ADMIN" || userRole === "ASSET_MANAGER";
+  const canAudit = userRole === "AUDITOR";
+  const isAdmin = userRole === "ADMIN";
+  const canTransfer = userRole === "ADMIN" || userRole === "ASSET_MANAGER";
+
+  if (!contractConnected) {
+    return (
+      <div style={{
+        padding: "50px",
+        textAlign: "center",
+        background: "linear-gradient(135deg, #1a237e 0%, #283593 100%)",
+        minHeight: "100vh",
+        color: "white"
+      }}>
+        <h1 style={{ color: "white", marginBottom: "30px" }}>Blockchain Asset Management</h1>
+        <div style={{
+          backgroundColor: "rgba(255, 255, 255, 0.1)",
+          padding: "40px",
+          borderRadius: "15px",
+          maxWidth: "600px",
+          margin: "0 auto",
+          backdropFilter: "blur(10px)"
+        }}>
+          <h2 style={{ color: "#ff9800", marginBottom: "20px" }}>Contract Not Deployed</h2>
+          <p style={{ marginBottom: "20px", fontSize: "16px" }}>
+            The AssetManagement contract is not deployed at address:
+          </p>
+          <div style={{
+            backgroundColor: "rgba(0, 0, 0, 0.3)",
+            padding: "15px",
+            borderRadius: "8px",
+            fontFamily: "monospace",
+            marginBottom: "20px",
+            wordBreak: "break-all"
+          }}>
+            {contractAddress}
+          </div>
+          <p style={{ marginBottom: "30px" }}>
+            Please deploy the AssetManagement.sol contract to your local blockchain first.
+          </p>
+          <div style={{ textAlign: "left", marginBottom: "30px" }}>
+            <h3 style={{ color: "#4caf50" }}>Deployment Steps:</h3>
+            <ol style={{ paddingLeft: "20px" }}>
+              <li>Compile AssetManagement.sol in Remix or Truffle</li>
+              <li>Deploy to local network (Ganache)</li>
+              <li>Copy the deployed contract address</li>
+              <li>Update the contract address in App.js or use environment variable</li>
+            </ol>
+          </div>
+          <button
+            onClick={() => window.location.reload()}
+            style={{
+              padding: "12px 30px",
+              backgroundColor: "#2196f3",
+              color: "white",
+              border: "none",
+              borderRadius: "8px",
+              cursor: "pointer",
+              fontSize: "16px",
+              fontWeight: "bold"
+            }}
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // ========== LOGIN PAGE ==========
+  if (!isLoggedIn) {
+    return (
+      <div style={{
+        padding: "20px",
+        maxWidth: "800px",
+        margin: "0 auto",
+        background: "linear-gradient(135deg, #1a237e 0%, #283593 25%, #303f9f 50%, #3949ab 75%, #3f51b5 100%)",
+        minHeight: "100vh",
+        color: "white",
+        display: "flex",
+        flexDirection: "column",
+        justifyContent: "center"
+      }}>
+        <div style={{
+          backgroundColor: "rgba(255, 255, 255, 0.1)",
+          padding: "40px",
+          borderRadius: "15px",
+          backdropFilter: "blur(10px)",
+          border: "1px solid rgba(255, 255, 255, 0.2)"
+        }}>
+          <div style={{ textAlign: "center", marginBottom: "30px" }}>
+            <h1 style={{ color: "white", fontSize: "36px", fontWeight: "700", marginBottom: "10px" }}>
+              Blockchain Asset Management
+            </h1>
+            <p style={{ color: "#bbdefb", fontSize: "16px" }}>
+              Select a wallet to login and manage your assets
+            </p>
+          </div>
+
+          {error && (
+            <div style={{
+              backgroundColor: "rgba(244, 67, 54, 0.2)",
+              padding: "15px",
+              borderRadius: "10px",
+              marginBottom: "20px",
+              border: "1px solid #f44336",
+              color: "#ffcdd2"
+            }}>
+              ⚠️ {error}
+            </div>
+          )}
+
+          <div style={{
+            backgroundColor: "rgba(255, 255, 255, 0.05)",
+            padding: "20px",
+            borderRadius: "10px",
+            marginBottom: "30px"
+          }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "15px" }}>
+              <h2 style={{ color: "white", fontSize: "20px", margin: 0 }}>Available Wallets</h2>
+              <button
+                onClick={fetchWallets}
+                disabled={isLoadingWallets}
+                style={{
+                  padding: "8px 15px",
+                  backgroundColor: "#673ab7",
+                  color: "white",
+                  border: "none",
+                  borderRadius: "6px",
+                  cursor: "pointer",
+                  fontSize: "14px",
+                  opacity: isLoadingWallets ? 0.6 : 1
+                }}
+              >
+                {isLoadingWallets ? "Loading..." : "Refresh"}
+              </button>
+            </div>
+
+            {isLoadingWallets ? (
+              <div style={{ textAlign: "center", padding: "30px" }}>
+                <div style={{ color: "#bbdefb" }}>Loading available wallets...</div>
+              </div>
+            ) : wallets.length === 0 ? (
+              <div style={{ textAlign: "center", padding: "30px", color: "#ffcdd2" }}>
+                No wallets found. Make sure Ganache is running.
+              </div>
+            ) : (
+              <div style={{ maxHeight: "400px", overflowY: "auto" }}>
+                {wallets.map((wallet) => (
+                  <div
+                    key={wallet.index}
+                    onClick={() => handleLogin(wallet.index)}
+                    style={{
+                      padding: "15px",
+                      marginBottom: "10px",
+                      backgroundColor: "rgba(255, 255, 255, 0.1)",
+                      border: "1px solid rgba(255, 255, 255, 0.2)",
+                      borderRadius: "8px",
+                      cursor: "pointer",
+                      transition: "all 0.2s"
+                    }}
+                    onMouseEnter={(e) => {
+                      e.currentTarget.style.backgroundColor = "rgba(33, 150, 243, 0.2)";
+                      e.currentTarget.style.borderColor = "#2196f3";
+                    }}
+                    onMouseLeave={(e) => {
+                      e.currentTarget.style.backgroundColor = "rgba(255, 255, 255, 0.1)";
+                      e.currentTarget.style.borderColor = "rgba(255, 255, 255, 0.2)";
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <div style={{ flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", marginBottom: "5px" }}>
+                          <div style={{
+                            width: "40px",
+                            height: "40px",
+                            borderRadius: "50%",
+                            backgroundColor: ROLE_COLORS[wallet.role] || "#757575",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            fontSize: "16px",
+                            fontWeight: "bold",
+                            color: "white",
+                            marginRight: "15px"
+                          }}>
+                            {wallet.index + 1}
+                          </div>
+                          <div>
+                            <div style={{ fontSize: "16px", fontWeight: "bold", color: "white" }}>
+                              Account {wallet.index + 1}
+                            </div>
+                            <div style={{ fontSize: "12px", color: "#bbdefb", fontFamily: "monospace" }}>
+                              {wallet.address.slice(0, 10)}...{wallet.address.slice(-8)}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: "5px" }}>
+                        <div style={{
+                          padding: "4px 10px",
+                          backgroundColor: ROLE_COLORS[wallet.role] || "#757575",
+                          borderRadius: "12px",
+                          fontSize: "12px",
+                          color: "white",
+                          fontWeight: "bold"
+                        }}>
+                          {wallet.role}
+                        </div>
+                        <div style={{ fontSize: "14px", color: "#4caf50", fontWeight: "bold" }}>
+                          {wallet.balance}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style={{ marginTop: "10px", display: "flex", justifyContent: "space-between" }}>
+                      <div style={{ fontSize: "12px", color: "#e0e0e0" }}>
+                        Click to login as this account
+                      </div>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          viewLoginAccountDetails(wallet.index);
+                        }}
+                        style={{
+                          padding: "5px 10px",
+                          backgroundColor: "rgba(255, 255, 255, 0.1)",
+                          color: "#bbdefb",
+                          border: "1px solid rgba(255, 255, 255, 0.3)",
+                          borderRadius: "4px",
+                          cursor: "pointer",
+                          fontSize: "11px"
+                        }}
+                      >
+                        View Details
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div style={{
+            backgroundColor: "rgba(255, 255, 255, 0.05)",
+            padding: "20px",
+            borderRadius: "10px",
+            marginBottom: "20px"
+          }}>
+            <h3 style={{ color: "white", fontSize: "16px", marginBottom: "10px" }}>About This System</h3>
+            <div style={{ color: "#bbdefb", fontSize: "14px", lineHeight: "1.6" }}>
+              <p>This is a blockchain-based asset management system with role-based access:</p>
+              <ul style={{ paddingLeft: "20px", marginTop: "10px" }}>
+                <li><strong style={{ color: "#f44336" }}>ADMIN</strong>: Full system control including role management</li>
+                <li><strong style={{ color: "#4caf50" }}>ASSET MANAGER</strong>: Can create, update, and transfer assets</li>
+                <li><strong style={{ color: "#ff9800" }}>AUDITOR</strong>: Can view full ownership history of assets</li>
+                <li><strong style={{ color: "#757575" }}>VIEWER</strong>: Can view assets only</li>
+              </ul>
+            </div>
+          </div>
+
+          <div style={{ textAlign: "center", color: "#bbdefb", fontSize: "12px", marginTop: "20px" }}>
+            <p>Running on local Ganache blockchain • Contract: {contractAddress.slice(0, 10)}...</p>
+          </div>
+        </div>
+
+        {/* Login Account Details Modal */}
+        {showLoginAccountModal && loginAccountDetails && (
+          <div style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0, 0, 0, 0.7)",
+            display: "flex",
+            justifyContent: "center",
+            alignItems: "center",
+            zIndex: 1000,
+            backdropFilter: "blur(5px)"
+          }}>
+            <div style={{
+              backgroundColor: "rgba(26, 35, 126, 0.95)",
+              padding: "30px",
+              borderRadius: "15px",
+              maxWidth: "500px",
+              width: "90%",
+              border: "2px solid rgba(255, 255, 255, 0.3)",
+              backdropFilter: "blur(10px)"
+            }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px" }}>
+                <h2 style={{ color: "white", margin: 0 }}>Account Details</h2>
+                <button
+                  onClick={() => setShowLoginAccountModal(false)}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "white",
+                    fontSize: "24px",
+                    cursor: "pointer"
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+
+              <div style={{ marginBottom: "20px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "15px" }}>
+                  <div style={{
+                    width: "50px",
+                    height: "50px",
+                    borderRadius: "50%",
+                    backgroundColor: ROLE_COLORS[loginAccountDetails.role] || "#757575",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    fontSize: "20px",
+                    fontWeight: "bold",
+                    color: "white"
+                  }}>
+                    {loginAccountDetails.index + 1}
+                  </div>
+                  <div>
+                    <div style={{ fontSize: "18px", fontWeight: "bold", color: "white" }}>
+                      Account {loginAccountDetails.index + 1}
+                    </div>
+                    <div style={{
+                      padding: "4px 12px",
+                      backgroundColor: ROLE_COLORS[loginAccountDetails.role] || "#757575",
+                      borderRadius: "20px",
+                      fontSize: "12px",
+                      color: "white",
+                      display: "inline-block",
+                      marginTop: "5px"
+                    }}>
+                      {loginAccountDetails.role}
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ backgroundColor: "rgba(255, 255, 255, 0.1)", padding: "15px", borderRadius: "10px" }}>
+                  <div style={{ marginBottom: "15px" }}>
+                    <div style={{ fontSize: "13px", color: "#bbdefb", marginBottom: "5px" }}>Wallet Address</div>
+                    <div style={{
+                      fontFamily: "monospace",
+                      fontSize: "14px",
+                      color: "white",
+                      backgroundColor: "rgba(0, 0, 0, 0.3)",
+                      padding: "10px",
+                      borderRadius: "6px",
+                      wordBreak: "break-all"
+                    }}>
+                      {loginAccountDetails.address}
+                    </div>
+                  </div>
+
+                  <div style={{ marginBottom: "15px" }}>
+                    <div style={{ fontSize: "13px", color: "#bbdefb", marginBottom: "5px" }}>Balance</div>
+                    <div style={{
+                      fontSize: "24px",
+                      fontWeight: "bold",
+                      color: "#4caf50",
+                      padding: "10px",
+                      backgroundColor: "rgba(76, 175, 80, 0.2)",
+                      borderRadius: "6px",
+                      textAlign: "center"
+                    }}>
+                      {loginAccountDetails.balance}
+                    </div>
+                  </div>
+
+                  <div style={{ marginBottom: "15px" }}>
+                    <div style={{ fontSize: "13px", color: "#bbdefb", marginBottom: "5px" }}>Permissions</div>
+                    <div style={{ display: "flex", gap: "10px" }}>
+                      <div style={{
+                        padding: "8px 12px",
+                        backgroundColor: loginAccountDetails.isAdmin ? "rgba(244, 67, 54, 0.3)" : "rgba(255, 255, 255, 0.1)",
+                        borderRadius: "6px",
+                        fontSize: "12px",
+                        color: "white",
+                        flex: 1
+                      }}>
+                        Admin: {loginAccountDetails.isAdmin ? "✓" : "✗"}
+                      </div>
+                      <div style={{
+                        padding: "8px 12px",
+                        backgroundColor: loginAccountDetails.isManager ? "rgba(76, 175, 80, 0.3)" : "rgba(255, 255, 255, 0.1)",
+                        borderRadius: "6px",
+                        fontSize: "12px",
+                        color: "white",
+                        flex: 1
+                      }}>
+                        Manager: {loginAccountDetails.isManager ? "✓" : "✗"}
+                      </div>
+                      <div style={{
+                        padding: "8px 12px",
+                        backgroundColor: loginAccountDetails.isAuditor ? "rgba(255, 152, 0, 0.3)" : "rgba(255, 255, 255, 0.1)",
+                        borderRadius: "6px",
+                        fontSize: "12px",
+                        color: "white",
+                        flex: 1
+                      }}>
+                        Auditor: {loginAccountDetails.isAuditor ? "✓" : "✗"}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: "10px" }}>
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(loginAccountDetails.address);
+                    alert("Address copied to clipboard!");
+                  }}
+                  style={{
+                    padding: "12px 20px",
+                    backgroundColor: "#2196f3",
+                    color: "white",
+                    border: "none",
+                    borderRadius: "6px",
+                    cursor: "pointer",
+                    flex: 1,
+                    fontWeight: "bold"
+                  }}
+                >
+                  Copy Address
+                </button>
+                <button
+                  onClick={() => {
+                    handleLogin(loginAccountDetails.index);
+                    setShowLoginAccountModal(false);
+                  }}
+                  style={{
+                    padding: "12px 20px",
+                    backgroundColor: "#4caf50",
+                    color: "white",
+                    border: "none",
+                    borderRadius: "6px",
+                    cursor: "pointer",
+                    flex: 1,
+                    fontWeight: "bold"
+                  }}
+                >
+                  Login to This Account
+                </button>
+                <button
+                  onClick={() => setShowLoginAccountModal(false)}
+                  style={{
+                    padding: "12px 20px",
+                    backgroundColor: "rgba(255, 255, 255, 0.2)",
+                    color: "white",
+                    border: "none",
+                    borderRadius: "6px",
+                    cursor: "pointer",
+                    flex: 1
+                  }}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ========== MAIN APP (LOGGED IN) ==========
+  return (
+    <div style={{
+      padding: "20px",
+      maxWidth: "1200px",
+      margin: "0 auto",
+      background: "linear-gradient(135deg, #1a237e 0%, #283593 25%, #303f9f 50%, #3949ab 75%, #3f51b5 100%)",
+      minHeight: "100vh",
+      color: "white"
+    }}>
+      {/* Header with User Info */}
+      <div style={{
+        display: "flex",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: "30px",
+        paddingBottom: "15px",
+        borderBottom: "1px solid rgba(255, 255, 255, 0.2)"
+      }}>
+        <div>
+          <h1 style={{
+            color: "white",
+            fontSize: "28px",
+            fontWeight: "700",
+            marginBottom: "5px"
+          }}>
+            Blockchain Asset Management
+          </h1>
+          <div style={{ fontSize: "14px", color: "#bbdefb" }}>
+            Contract: {contractAddress.slice(0, 10)}...
+          </div>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: "20px" }}>
+          <div style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "10px",
+            padding: "10px 15px",
+            backgroundColor: "rgba(255, 255, 255, 0.1)",
+            borderRadius: "10px",
+            backdropFilter: "blur(10px)"
+          }}>
+            <div style={{
+              width: "40px",
+              height: "40px",
+              borderRadius: "50%",
+              backgroundColor: ROLE_COLORS[userRole] || "#757575",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: "16px",
+              fontWeight: "bold",
+              color: "white"
+            }}>
+              {selectedWallet + 1}
+            </div>
+            <div>
+              <div style={{ fontSize: "14px", color: "#bbdefb" }}>Logged in as</div>
+              <div style={{ fontSize: "16px", fontWeight: "bold", color: "white" }}>
+                Account {selectedWallet + 1} • {wallets[selectedWallet]?.address?.slice(0, 8)}...
+              </div>
+            </div>
+            <div style={{
+              padding: "6px 12px",
+              backgroundColor: ROLE_COLORS[userRole] || "#757575",
+              color: "white",
+              borderRadius: "20px",
+              fontWeight: "bold",
+              fontSize: "14px"
+            }}>
+              {userRole || "Loading..."}
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: "10px" }}>
+            <button
+              onClick={() => viewAccountDetails(selectedWallet)}
+              style={{
+                padding: "10px 15px",
+                backgroundColor: "#2196f3",
+                color: "white",
+                border: "none",
+                borderRadius: "6px",
+                cursor: "pointer",
+                fontWeight: "bold"
+              }}
+            >
+              Account Details
+            </button>
+            <button
+              onClick={handleLogout}
+              style={{
+                padding: "10px 15px",
+                backgroundColor: "rgba(244, 67, 54, 0.8)",
+                color: "white",
+                border: "none",
+                borderRadius: "6px",
+                cursor: "pointer",
+                fontWeight: "bold"
+              }}
+            >
+              Logout
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {error && (
+        <div style={{
+          backgroundColor: "rgba(244, 67, 54, 0.2)",
+          padding: "15px",
+          borderRadius: "10px",
+          marginBottom: "20px",
+          border: "1px solid #f44336",
+          color: "#ffcdd2"
+        }}>
+          ⚠️ {error}
+        </div>
+      )}
+
+      {/* Rest of your existing app content remains exactly the same */}
+      {/* Register New Asset Section */}
+      <div style={{
+        backgroundColor: "rgba(255, 255, 255, 0.1)",
+        padding: "20px",
+        borderRadius: "10px",
+        marginBottom: "20px",
+        backdropFilter: "blur(10px)",
+        border: "1px solid rgba(255, 255, 255, 0.2)",
+        opacity: canCreate ? 1 : 0.6
+      }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "15px" }}>
+          <h3 style={{ color: "white", fontSize: "18px" }}>Register New Asset</h3>
+          {!canCreate && (
+            <div style={{
+              padding: "5px 10px",
+              backgroundColor: "rgba(244, 67, 54, 0.3)",
+              color: "#ffcdd2",
+              borderRadius: "4px",
+              fontSize: "12px",
+              fontWeight: "bold"
+            }}>
+              Requires Asset Manager role
+            </div>
+          )}
+        </div>
+        <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", marginBottom: "15px" }}>
+          <input
+            placeholder="Serial Number"
+            value={serial}
+            onChange={(e) => setSerial(e.target.value)}
+            disabled={!canCreate}
+            style={{
+              padding: "10px",
+              flex: "1",
+              minWidth: "200px",
+              borderRadius: "6px",
+              border: "1px solid rgba(255, 255, 255, 0.3)",
+              backgroundColor: "rgba(255, 255, 255, 0.1)",
+              color: "white",
+              opacity: canCreate ? 1 : 0.5
+            }}
+          />
+          <input
+            placeholder="Asset Name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            disabled={!canCreate}
+            style={{
+              padding: "10px",
+              flex: "1",
+              minWidth: "200px",
+              borderRadius: "6px",
+              border: "1px solid rgba(255, 255, 255, 0.3)",
+              backgroundColor: "rgba(255, 255, 255, 0.1)",
+              color: "white",
+              opacity: canCreate ? 1 : 0.5
+            }}
+          />
+          <select
+            value={assetType}
+            onChange={(e) => setAssetType(parseInt(e.target.value))}
+            disabled={!canCreate}
+            style={{
+              padding: "10px",
+              flex: "1",
+              minWidth: "200px",
+              borderRadius: "6px",
+              border: "1px solid rgba(255, 255, 255, 0.3)",
+              backgroundColor: "rgba(255, 255, 255, 0.1)",
+              color: "white",
+              opacity: canCreate ? 1 : 0.5
+            }}
+          >
+            {ASSET_TYPES.map((type) => (
+              <option key={type.value} value={type.value} style={{ backgroundColor: "#1a237e", color: "white" }}>
+                {type.label}
+              </option>
+            ))}
+          </select>
+          <select
+            value={assetStatus}
+            onChange={(e) => setAssetStatus(parseInt(e.target.value))}
+            disabled={!canCreate}
+            style={{
+              padding: "10px",
+              flex: "1",
+              minWidth: "200px",
+              borderRadius: "6px",
+              border: "1px solid rgba(255, 255, 255, 0.3)",
+              backgroundColor: "rgba(255, 255, 255, 0.1)",
+              color: "white",
+              opacity: canCreate ? 1 : 0.5
+            }}
+          >
+            {ASSET_STATUSES.map((status) => (
+              <option key={status.value} value={status.value} style={{ backgroundColor: "#1a237e", color: "white" }}>
+                {status.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          onClick={createAsset}
+          disabled={!canCreate}
+          style={{
+            padding: "10px 25px",
+            backgroundColor: canCreate ? "#2196f3" : "#757575",
+            color: "white",
+            border: "none",
+            borderRadius: "6px",
+            cursor: canCreate ? "pointer" : "not-allowed",
+            fontWeight: "bold",
+            opacity: canCreate ? 1 : 0.6
+          }}
+        >
+          {canCreate ? "Register Asset" : "Requires Asset Manager Role"}
+        </button>
+      </div>
+
+      {/* View Asset Section */}
+      <div style={{
+        backgroundColor: "rgba(255, 255, 255, 0.1)",
+        padding: "20px",
+        borderRadius: "10px",
+        marginBottom: "20px",
+        backdropFilter: "blur(10px)",
+        border: "1px solid rgba(255, 255, 255, 0.2)"
+      }}>
+        <h3 style={{ color: "white", marginBottom: "15px", fontSize: "18px" }}>View Asset</h3>
+        <div style={{ display: "flex", gap: "12px", marginBottom: "15px" }}>
+          <input
+            placeholder="Enter Serial Number"
+            value={serial}
+            onChange={(e) => setSerial(e.target.value)}
+            style={{
+              padding: "10px",
+              flex: "1",
+              borderRadius: "6px",
+              border: "1px solid rgba(255, 255, 255, 0.3)",
+              backgroundColor: "rgba(255, 255, 255, 0.1)",
+              color: "white"
+            }}
+          />
+          <button
+            onClick={() => getAsset()}
+            style={{
+              padding: "10px 20px",
+              backgroundColor: "#4caf50",
+              color: "white",
+              border: "none",
+              borderRadius: "6px",
+              cursor: "pointer",
+              fontWeight: "bold"
+            }}
+          >
+            View Asset
+          </button>
+          <button
+            onClick={getAllAssets}
+            disabled={loading}
+            style={{
+              padding: "10px 20px",
+              backgroundColor: "#ff9800",
+              color: "white",
+              border: "none",
+              borderRadius: "6px",
+              cursor: loading ? "not-allowed" : "pointer",
+              opacity: loading ? 0.6 : 1,
+              fontWeight: "bold"
+            }}
+          >
+            {loading ? "Loading..." : "List All Assets"}
+          </button>
+        </div>
+      </div>
+
+      {/* Asset Details Display */}
+      {asset && (
+        <div style={{
+          marginBottom: "20px",
+          padding: "20px",
+          border: "1px solid rgba(76, 175, 80, 0.5)",
+          borderRadius: "10px",
+          backgroundColor: "rgba(76, 175, 80, 0.1)",
+          backdropFilter: "blur(10px)"
+        }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "15px" }}>
+            <h3 style={{ color: "white", fontSize: "18px" }}>Asset Details: {asset.serialNumber}</h3>
+            <div style={{ display: "flex", gap: "10px" }}>
+              {canAudit && (
+                <button
+                  onClick={() => viewFullHistory(asset.serialNumber)}
+                  style={{
+                    padding: "8px 15px",
+                    backgroundColor: "#9c27b0",
+                    color: "white",
+                    border: "none",
+                    borderRadius: "6px",
+                    cursor: "pointer",
+                    fontWeight: "bold",
+                    fontSize: "13px"
+                  }}
+                >
+                  View Full History
+                </button>
+              )}
+              <div style={{ display: "flex", gap: "5px", alignItems: "center" }}>
+                <select
+                  value={statusUpdateMap[asset.serialNumber] || asset.statusValue}
+                  onChange={(e) => handleStatusChange(asset.serialNumber, e.target.value)}
+                  style={{
+                    padding: "8px",
+                    borderRadius: "6px",
+                    border: "1px solid rgba(255, 255, 255, 0.3)",
+                    backgroundColor: "rgba(255, 255, 255, 0.1)",
+                    color: "white"
+                  }}
+                >
+                  {ASSET_STATUSES.map((status) => (
+                    <option key={status.value} value={status.value} style={{ backgroundColor: "#1a237e", color: "white" }}>
+                      {status.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={() => updateStatus(asset.serialNumber, asset.statusValue)}
+                  disabled={!canCreate}
+                  style={{
+                    padding: "8px 15px",
+                    backgroundColor: canCreate ? "#9c27b0" : "#757575",
+                    color: "white",
+                    border: "none",
+                    borderRadius: "6px",
+                    cursor: canCreate ? "pointer" : "not-allowed",
+                    fontWeight: "bold",
+                    fontSize: "13px"
+                  }}
+                >
+                  Update Status
+                </button>
+              </div>
+              <button
+                onClick={() => transferAsset(asset.serialNumber)}
+                disabled={!(canTransfer && asset.status === "ACTIVE")}
+                style={{
+                  padding: "8px 15px",
+                  backgroundColor: (canTransfer && asset.status === "ACTIVE") ? "#ff9800" : "#757575",
+                  color: "white",
+                  border: "none",
+                  borderRadius: "6px",
+                  cursor: (canTransfer && asset.status === "ACTIVE") ? "pointer" : "not-allowed",
+                  fontWeight: "bold",
+                  fontSize: "13px"
+                }}
+              >
+                {asset.status === "ACTIVE" ?
+                  (canTransfer ? "Transfer Ownership" : "Transfer Restricted") :
+                  "Transfer Disabled"}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: "15px" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "12px" }}>
+              <div>
+                <p style={{ marginBottom: "6px", color: "#e0e0e0", fontSize: "13px" }}>Serial Number</p>
+                <p style={{ fontWeight: "bold", fontSize: "14px", color: "white" }}>{asset.serialNumber}</p>
+              </div>
+              <div>
+                <p style={{ marginBottom: "6px", color: "#e0e0e0", fontSize: "13px" }}>Asset Name</p>
+                <p style={{ fontWeight: "bold", fontSize: "14px", color: "white" }}>{asset.name}</p>
+              </div>
+              <div>
+                <p style={{ marginBottom: "6px", color: "#e0e0e0", fontSize: "13px" }}>Asset Type</p>
+                <p style={{ fontWeight: "bold", fontSize: "14px", color: "white" }}>{asset.assetType}</p>
+              </div>
+              <div>
+                <p style={{ marginBottom: "6px", color: "#e0e0e0", fontSize: "13px" }}>Created At</p>
+                <p style={{ fontWeight: "bold", fontSize: "14px", color: "white" }}>{new Date(asset.createdAt * 1000).toLocaleString()}</p>
+              </div>
+              <div>
+                <p style={{ marginBottom: "6px", color: "#e0e0e0", fontSize: "13px" }}>Current Status</p>
+                <div style={{
+                  padding: "6px 12px",
+                  borderRadius: "20px",
+                  backgroundColor:
+                    asset.status === "ACTIVE" ? "rgba(76, 175, 80, 0.3)" :
+                      asset.status === "LOST" ? "rgba(244, 67, 54, 0.3)" :
+                        "rgba(158, 158, 158, 0.3)",
+                  color: "white",
+                  fontWeight: "bold",
+                  fontSize: "13px",
+                  display: "inline-block",
+                  border: `2px solid ${
+                    asset.status === "ACTIVE" ? "#4caf50" :
+                      asset.status === "LOST" ? "#f44336" :
+                        "#9e9e9e"
+                  }`
+                }}>
+                  {asset.status}
+                </div>
+              </div>
+              <div>
+                <p style={{ marginBottom: "6px", color: "#e0e0e0", fontSize: "13px" }}>Owners</p>
+                <p style={{ fontWeight: "bold", fontSize: "14px", color: "white" }}>{asset.ownershipHistory.length}</p>
+              </div>
+            </div>
+
+            <div>
+              <p style={{ marginBottom: "6px", color: "#e0e0e0", fontSize: "13px" }}>Current Owner</p>
+              <div style={{
+                padding: "10px",
+                backgroundColor: "rgba(76, 175, 80, 0.2)",
+                borderRadius: "6px",
+                border: "1px solid rgba(76, 175, 80, 0.5)",
+                fontFamily: "monospace",
+                fontSize: "13px",
+                color: "#e8f5e9"
+              }}>
+                {asset.currentOwner}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* All Assets Table */}
+      {allAssets.length > 0 && (
+        <div style={{ marginTop: "20px" }}>
+          <h3 style={{ color: "white", marginBottom: "15px", fontSize: "18px" }}>All Assets ({allAssets.length})</h3>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{
+              width: "100%",
+              borderCollapse: "collapse",
+              border: "1px solid rgba(255, 255, 255, 0.2)",
+              borderRadius: "8px"
+            }}>
+              <thead>
+                <tr style={{ backgroundColor: "rgba(33, 150, 243, 0.8)", color: "white" }}>
+                  <th style={{ padding: "12px", border: "1px solid rgba(255, 255, 255, 0.3)", textAlign: "left" }}>Serial</th>
+                  <th style={{ padding: "12px", border: "1px solid rgba(255, 255, 255, 0.3)", textAlign: "left" }}>Name</th>
+                  <th style={{ padding: "12px", border: "1px solid rgba(255, 255, 255, 0.3)", textAlign: "left" }}>Type</th>
+                  <th style={{ padding: "12px", border: "1px solid rgba(255, 255, 255, 0.3)", textAlign: "left" }}>Status</th>
+                  <th style={{ padding: "12px", border: "1px solid rgba(255, 255, 255, 0.3)", textAlign: "left" }}>Owner</th>
+                  <th style={{ padding: "12px", border: "1px solid rgba(255, 255, 255, 0.3)", textAlign: "left" }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {allAssets.map((assetItem, index) => (
+                  <tr
+                    key={index}
+                    style={{
+                      border: "1px solid rgba(255, 255, 255, 0.1)",
+                      backgroundColor: index % 2 === 0 ? "rgba(255, 255, 255, 0.05)" : "rgba(255, 255, 255, 0.1)"
+                    }}
+                  >
+                    <td style={{ padding: "10px", border: "1px solid rgba(255, 255, 255, 0.1)", color: "white", cursor: "pointer" }}
+                      onClick={() => getAsset(assetItem.serialNumber)}>
+                      {assetItem.serialNumber}
+                    </td>
+                    <td style={{ padding: "10px", border: "1px solid rgba(255, 255, 255, 0.1)", color: "white" }}>{assetItem.name}</td>
+                    <td style={{ padding: "10px", border: "1px solid rgba(255, 255, 255, 0.1)" }}>
+                      <span style={{
+                        padding: "4px 8px",
+                        borderRadius: "6px",
+                        backgroundColor: "rgba(255, 255, 255, 0.2)",
+                        color: "white",
+                        fontSize: "12px",
+                        fontWeight: "bold"
+                      }}>
+                        {assetItem.assetType}
+                      </span>
+                    </td>
+                    <td style={{ padding: "10px", border: "1px solid rgba(255, 255, 255, 0.1)" }}>
+                      <span style={{
+                        padding: "4px 10px",
+                        borderRadius: "20px",
+                        backgroundColor:
+                          assetItem.status === "ACTIVE" ? "rgba(76, 175, 80, 0.3)" :
+                            assetItem.status === "LOST" ? "rgba(244, 67, 54, 0.3)" :
+                              "rgba(158, 158, 158, 0.3)",
+                        color: "white",
+                        fontSize: "12px",
+                        fontWeight: "bold",
+                        border: `1px solid ${
+                          assetItem.status === "ACTIVE" ? "#4caf50" :
+                            assetItem.status === "LOST" ? "#f44336" :
+                              "#9e9e9e"
+                        }`
+                      }}>
+                        {assetItem.status}
+                      </span>
+                    </td>
+                    <td style={{
+                      padding: "10px",
+                      border: "1px solid rgba(255, 255, 255, 0.1)",
+                      fontFamily: "monospace",
+                      fontSize: "12px",
+                      color: "#bbdefb"
+                    }}>
+                      {assetItem.currentOwner}
+                    </td>
+                    <td style={{ padding: "10px", border: "1px solid rgba(255, 255, 255, 0.1)" }}>
+                      <div style={{ display: "flex", gap: "5px", flexWrap: "wrap" }}>
+                        {canAudit && (
+                          <button
+                            onClick={() => viewFullHistory(assetItem.serialNumber)}
+                            style={{
+                              padding: "5px 10px",
+                              backgroundColor: "#9c27b0",
+                              color: "white",
+                              border: "none",
+                              borderRadius: "4px",
+                              cursor: "pointer",
+                              fontSize: "11px"
+                            }}
+                          >
+                            History
+                          </button>
+                        )}
+                        <button
+                          onClick={() => getAsset(assetItem.serialNumber)}
+                          style={{
+                            padding: "5px 10px",
+                            backgroundColor: "#2196f3",
+                            color: "white",
+                            border: "none",
+                            borderRadius: "4px",
+                            cursor: "pointer",
+                            fontSize: "11px"
+                          }}
+                        >
+                          View
+                        </button>
+                        {canCreate && (
+                          <div style={{ display: "flex", gap: "2px" }}>
+                            <select
+                              value={statusUpdateMap[assetItem.serialNumber] || assetItem.statusValue}
+                              onChange={(e) => handleStatusChange(assetItem.serialNumber, e.target.value)}
+                              style={{
+                                padding: "5px",
+                                borderRadius: "4px",
+                                border: "1px solid rgba(255, 255, 255, 0.3)",
+                                backgroundColor: "rgba(255, 255, 255, 0.1)",
+                                color: "white",
+                                fontSize: "11px",
+                                width: "80px"
+                              }}
+                            >
+                              {ASSET_STATUSES.map((status) => (
+                                <option key={status.value} value={status.value}>
+                                  {status.label}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              onClick={() => updateStatus(assetItem.serialNumber, assetItem.statusValue)}
+                              style={{
+                                padding: "5px 10px",
+                                backgroundColor: "#9c27b0",
+                                color: "white",
+                                border: "none",
+                                borderRadius: "4px",
+                                cursor: "pointer",
+                                fontSize: "11px"
+                              }}
+                            >
+                              Update
+                            </button>
+                          </div>
+                        )}
+                        {canTransfer && assetItem.status === "ACTIVE" && (
+                          <button
+                            onClick={() => transferAsset(assetItem.serialNumber)}
+                            style={{
+                              padding: "5px 10px",
+                              backgroundColor: "#ff9800",
+                              color: "white",
+                              border: "none",
+                              borderRadius: "4px",
+                              cursor: "pointer",
+                              fontSize: "11px"
+                            }}
+                          >
+                            Transfer
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Account Details Modal - This remains the same as before */}
+      {showAccountModal && selectedAccountDetails && (
+        <div style={{
+          position: "fixed",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: "rgba(0, 0, 0, 0.7)",
+          display: "flex",
+          justifyContent: "center",
+          alignItems: "center",
+          zIndex: 1000,
+          backdropFilter: "blur(5px)"
+        }}>
+          <div style={{
+            backgroundColor: "rgba(26, 35, 126, 0.95)",
+            padding: "30px",
+            borderRadius: "15px",
+            maxWidth: "500px",
+            width: "90%",
+            border: "2px solid rgba(255, 255, 255, 0.3)",
+            backdropFilter: "blur(10px)"
+          }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px" }}>
+              <h2 style={{ color: "white", margin: 0 }}>Account Details</h2>
+              <button
+                onClick={() => setShowAccountModal(false)}
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "white",
+                  fontSize: "24px",
+                  cursor: "pointer"
+                }}
+              >
+                ×
+              </button>
+            </div>
+
+            {/* ... rest of account details modal ... */}
+            {/* This remains exactly the same as in your original code */}
+          </div>
+        </div>
+      )}
+
+      {/* Full History Modal - This remains the same */}
+      {showHistoryModal && (
+        <div style={{
+          position: "fixed",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: "rgba(0, 0, 0, 0.7)",
+          display: "flex",
+          justifyContent: "center",
+          alignItems: "center",
+          zIndex: 1000,
+          backdropFilter: "blur(5px)"
+        }}>
+          <div style={{
+            backgroundColor: "rgba(26, 35, 126, 0.95)",
+            padding: "30px",
+            borderRadius: "15px",
+            maxWidth: "600px",
+            width: "90%",
+            maxHeight: "80vh",
+            overflowY: "auto",
+            border: "2px solid rgba(255, 255, 255, 0.3)",
+            backdropFilter: "blur(10px)"
+          }}>
+            {index === fullHistory.length - 1 ? "Current Owner" : "Previous Owner"}
+        </div>
+        </div>
+        </div>
+        <div style={{
+          fontFamily: "monospace",
+          fontSize: "13px",
+          color: "#e0e0e0",
+          marginTop: "8px",
+          padding: "8px",
+          backgroundColor: "rgba(0, 0, 0, 0.3)",
+                                          borderRadius: "4px",
+                                          wordBreak: "break-all"
+        }}>
+        {owner}
+        </div>
+        </div>
+      ))}
+      </div>
+      </div>
+
+      <button
+      onClick={() => setShowHistoryModal(false)}
+      style={{
+        padding: "12px 20px",
+        backgroundColor: "rgba(255, 255, 255, 0.2)",
+                          color: "white",
+                          border: "none",
+                          borderRadius: "6px",
+                          cursor: "pointer",
+                          width: "100%"
+      }}
+      >
+      Close History
+      </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

@@ -1,0 +1,46 @@
+const hre = require("hardhat");
+
+async function main() {
+  console.log("Starting local deployment...");
+
+  // Get the contract factory
+  const AssetManagement = await hre.ethers.getContractFactory("AssetManagement");
+
+  // Deploy the contract
+  const assetManagement = await AssetManagement.deploy();
+
+  // Wait for deployment
+  await assetManagement.waitForDeployment();
+
+  // Get the contract address
+  const address = await assetManagement.getAddress();
+  console.log("AssetManagement deployed to:", address);
+
+  // Save contract address
+  const fs = require('fs');
+  fs.writeFileSync('./contract-address.json', JSON.stringify({
+    address: address,
+    network: "localhost"
+  }, null, 2));
+
+  console.log("Contract address saved to contract-address.json");
+
+  // Return some useful information
+  return {
+    address: address,
+    contract: assetManagement
+  };
+}
+
+main()
+  .then((result) => {
+    console.log("\nLocal deployment complete!");
+    console.log("You can now test using:");
+    console.log("1. Hardhat console: npx hardhat console --network localhost");
+    console.log("2. Direct contract calls in your frontend");
+    process.exit(0);
+  })
+  .catch((error) => {
+    console.error("Deployment failed:", error);
+    process.exit(1);
+  });
